@@ -3,28 +3,12 @@
 # Non-destructive installer for LDAC A2DP Sink (receiving audio FROM a phone)
 # on Arch Linux with PipeWire + WirePlumber.
 #
-# What this does:
-#   1. Installs libldacdec (unofficial LDAC decoder, from AUR) with the
-#      build-target fix (make libldacdec.so, not make ldacdec).
-#   2. Builds ONLY libspa-codec-bluez5-ldac.so from PipeWire source matching
-#      the installed PipeWire version.
-#   3. Copies the plugin into a home-directory overlay.
-#   4. Adds a WirePlumber systemd drop-in setting SPA_PLUGIN_DIR.
-#   5. Restarts WirePlumber and verifies the plugin + decoder are loaded.
-#   6. Prompts for a phone reconnect, then checks the BlueZ transport for
-#      the Sony/LDAC configuration bytes.
-#
-# What this does NOT do:
-#   - Does not modify /usr/lib/spa-0.2 or any packaged PipeWire files.
-#   - Does not add a pipewire.service drop-in (only wireplumber.service).
-#   - Does not add WirePlumber Bluetooth role/codec config.
-#
-# Undo:       ./uninstall.sh
-# Rebuild:    ./rebuild.sh   (after a PipeWire update)
+# Undo:    ./uninstall.sh
+# Rebuild: ./rebuild.sh   (after a PipeWire update)
 
 set -euo pipefail
 
-VERSION="0.1.0"
+VERSION="0.2.0"
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 NOTES_DIR="${HOME}/ldac-install-notes"
@@ -49,7 +33,8 @@ info "pipewire-ldac-receiver install v${VERSION}"
 # --- 0. Preflight ------------------------------------------------------------
 info "Preflight"
 [ "$(id -u)" -ne 0 ] || die "Do not run as root; makepkg will refuse. Run as your normal user."
-for c in pacman git makepkg gcc make meson ninja patchelf pkg-config curl; do
+for c in pacman git makepkg gcc make meson ninja patchelf pkg-config curl \
+         spa-inspect bluetoothctl nm sha256sum ldd install; do
   require_cmd "$c"
 done
 pacman -Q pipewire    >/dev/null 2>&1 || die "pipewire not installed"
@@ -63,7 +48,7 @@ info "Installed PipeWire: ${PW_PKG_VER} (parsed: ${PW_VER})"
 systemctl --user is-active --quiet wireplumber.service \
   || warn "WirePlumber is not currently active; it will be started/restarted"
 
-# Legacy drop-in detection
+# Legacy drop-in detection (warn only, never remove)
 for f in "$HOME/.config/systemd/user/pipewire.service.d/ldac-test.conf" \
          "$HOME/.config/systemd/user/pipewire.service.d/ldac.conf"; do
   if [ -f "$f" ]; then
@@ -73,30 +58,67 @@ for f in "$HOME/.config/systemd/user/pipewire.service.d/ldac-test.conf" \
   fi
 done
 
+# --- Helper: verify libldacdec is usable -------------------------------------
+verify_libldacdec() {
+  pkg-config --exists ldacBT-dec || return 1
+  [ -f /usr/lib/libldacBT_dec.so ] || return 1
+  local tmpd rc
+  tmpd="$(mktemp -d)"
+  cat > "$tmpd/t.c" <<'EOF'
+#include <ldacBT_dec.h>
+int main(void) { return 0; }
+EOF
+  # --no-as-needed forces the linker to actually resolve -lldacBT_dec
+  gcc "$tmpd/t.c" -Wl,--no-as-needed \
+      $(pkg-config --cflags --libs ldacBT-dec) \
+      -o "$tmpd/t" 2>/dev/null
+  rc=$?
+  rm -rf "$tmpd"
+  return $rc
+}
+
+# --- Helper: apply the PKGBUILD fix (idempotent) -----------------------------
+apply_pkgbuild_fix() {
+  local pb="$1"
+  if grep -qE '^[[:space:]]*make ldacdec[[:space:]]*$' "$pb"; then
+    [ -f "${pb}.orig" ] || cp -n "$pb" "${pb}.orig"
+    sed -i -E 's|^([[:space:]]*)make ldacdec[[:space:]]*$|\1make libldacdec.so|' "$pb"
+    info "Applied build-target fix to $pb"
+  fi
+  grep -qE '^[[:space:]]*make libldacdec\.so[[:space:]]*$' "$pb" \
+    || die "PKGBUILD fix not applied; inspect $pb"
+}
+
 # --- 1. libldacdec -----------------------------------------------------------
 info "Step 1: libldacdec"
+
+NEED_LIB_BUILD=1
 if pacman -Q libldacdec >/dev/null 2>&1; then
-  info "libldacdec already installed: $(pacman -Q libldacdec)"
-else
+  if verify_libldacdec; then
+    info "libldacdec already installed and usable: $(pacman -Q libldacdec)"
+    NEED_LIB_BUILD=0
+  else
+    warn "libldacdec installed but failed verification (pkg-config/so/link test); rebuilding"
+  fi
+fi
+
+# If a clone exists, keep its PKGBUILD fixed for any future manual rebuild
+if [ -d "$BUILD_LIB/.git" ] && [ -f "$BUILD_LIB/PKGBUILD" ]; then
+  apply_pkgbuild_fix "$BUILD_LIB/PKGBUILD"
+fi
+
+if [ "$NEED_LIB_BUILD" -eq 1 ]; then
   if [ ! -d "$BUILD_LIB/.git" ]; then
     git clone https://aur.archlinux.org/libldacdec.git "$BUILD_LIB"
   else
     ( cd "$BUILD_LIB" && git pull --ff-only ) || warn "git pull failed; using existing checkout"
   fi
-
-  if grep -qE '^[[:space:]]*make ldacdec[[:space:]]*$' "$BUILD_LIB/PKGBUILD"; then
-    [ -f "$BUILD_LIB/PKGBUILD.orig" ] || cp -n "$BUILD_LIB/PKGBUILD" "$BUILD_LIB/PKGBUILD.orig"
-    sed -i -E 's|^([[:space:]]*)make ldacdec[[:space:]]*$|\1make libldacdec.so|' "$BUILD_LIB/PKGBUILD"
-  fi
-  grep -qE '^[[:space:]]*make libldacdec\.so[[:space:]]*$' "$BUILD_LIB/PKGBUILD" \
-    || die "PKGBUILD fix not applied; inspect $BUILD_LIB/PKGBUILD"
-
+  apply_pkgbuild_fix "$BUILD_LIB/PKGBUILD"
   info "Building and installing libldacdec (sudo password prompt expected)"
   ( cd "$BUILD_LIB" && LDFLAGS="" makepkg -siC )
+  verify_libldacdec || die "libldacdec built but verification failed"
 fi
 
-pkg-config --exists ldacBT-dec || die "pkg-config cannot find ldacBT-dec"
-test -f /usr/lib/libldacBT_dec.so || die "/usr/lib/libldacBT_dec.so missing"
 info "libldacdec OK: $(pkg-config --modversion ldacBT-dec)"
 
 # --- 2. Build only the LDAC SPA plugin ---------------------------------------
@@ -114,20 +136,30 @@ if [ ! -d "$SRC_DIR" ]; then
 fi
 [ -d "$SRC_DIR" ] || die "PipeWire source dir missing: $SRC_DIR"
 
-info "Meson setup"
-(
-  cd "$SRC_DIR"
+info "Meson setup (preserving any previous build dir)"
+cd "$SRC_DIR"
+PREV=""
+if [ -d build ]; then
+  PREV="build.prev.$(date +%s)"
+  mv build "$PREV"
+fi
+
+if ! ( meson setup build \
+        -Dbluez5=enabled \
+        -Dbluez5-codec-ldac=enabled \
+        -Dbluez5-codec-ldac-dec=enabled \
+        -Dsession-managers='[]' \
+        -Dtests=disabled \
+        -Dexamples=disabled \
+        -Ddocs=disabled \
+        -Dman=disabled \
+        2>&1 | tee "$MESON_OUT" ); then
+  warn "meson setup failed; restoring previous build dir"
   rm -rf build
-  meson setup build \
-    -Dbluez5=enabled \
-    -Dbluez5-codec-ldac=enabled \
-    -Dbluez5-codec-ldac-dec=enabled \
-    -Dsession-managers='[]' \
-    -Dtests=disabled \
-    -Dexamples=disabled \
-    -Ddocs=disabled \
-    -Dman=disabled
-) 2>&1 | tee "$MESON_OUT"
+  [ -n "$PREV" ] && [ -d "$PREV" ] && mv "$PREV" build
+  die "meson setup failed; see $MESON_OUT"
+fi
+[ -n "$PREV" ] && rm -rf "$PREV"
 
 grep -qE 'LDAC DEC[[:space:]]*:[[:space:]]*YES' "$MESON_OUT" \
   || die "LDAC DEC not enabled in meson output; see $MESON_OUT"
@@ -194,38 +226,68 @@ ACTION REQUIRED: reconnect your phone
 PROMPT
 read -r -p "Press Enter when the phone is reconnected and playing... " _
 
-if ! bluetoothctl devices Connected 2>/dev/null | grep -q .; then
+CONNECTED_DEVS="$(bluetoothctl devices Connected 2>/dev/null | awk '{print $2}' || true)"
+if [ -z "$CONNECTED_DEVS" ]; then
   warn "No Bluetooth device currently connected; LDAC verification may fail"
+else
+  info "Connected device(s): $(echo "$CONNECTED_DEVS" | tr '\n' ' ')"
 fi
 
 info "Step 6: BlueZ transport check"
-echo
-echo "-- transport objects --"
 mapfile -t OBJS < <(busctl tree org.bluez 2>/dev/null \
                     | grep -oE '/org/bluez/hci[0-9]+/dev_[^ ]+/fd[0-9]+' || true)
-for obj in "${OBJS[@]}"; do
-  echo
-  echo "-- $obj --"
-  busctl introspect org.bluez "$obj" 2>/dev/null \
-    | grep -E 'MediaTransport1|\.Codec|\.Configuration|\.State' || true
-done
+if [ "${#OBJS[@]}" -eq 0 ]; then
+  warn "No MediaTransport objects found. Is the phone connected and playing?"
+fi
 
 LDAC_FOUND=0
 for obj in "${OBJS[@]}"; do
   intro="$(busctl introspect org.bluez "$obj" 2>/dev/null || true)"
-  if echo "$intro" | grep -qE '\.Configuration.*45 1 0 0.*170 0'; then
-    LDAC_FOUND=1
-    echo ">>> LDAC configuration detected on $obj"
+  if [ -z "$intro" ]; then
+    echo "-- $obj (unreadable) --"
+    continue
+  fi
+
+  has_iface=0;  echo "$intro" | grep -q 'org.bluez.MediaTransport1' && has_iface=1
+  state="$(echo "$intro" | grep -oE '\.State[[:space:]]+.*' | awk '{print $3}' | tr -d '"' || true)"
+  codec="$(echo "$intro" | grep -oE '\.Codec[[:space:]]+.*' | awk '{print $3}' || true)"
+  cfg_line="$(echo "$intro" | grep -oE '\.Configuration[[:space:]]+.*' || true)"
+
+  dev_mac="$(echo "$obj" | grep -oE 'dev_[0-9A-Fa-f_]+' | sed 's/^dev_//; s/_/:/g' | tr 'a-f' 'A-F' || true)"
+
+  echo
+  echo "-- $obj --"
+  echo "   device:  ${dev_mac:-unknown}"
+  echo "   iface:   $([ "$has_iface" -eq 1 ] && echo 'MediaTransport1 ✓' || echo 'MISSING')"
+  echo "   codec:   ${codec:-?}"
+  echo "   state:   ${state:-?}"
+  [ -n "$cfg_line" ] && echo "   config:  $cfg_line"
+
+  # Decode config bytes when present (8 45 1 0 0 170 0 4 1)
+  if echo "$cfg_line" | grep -qE '45 1 0 0.*170 0'; then
+    echo "   decoded: Sony vendor 0x0000012D, LDAC codec 0x00AA"
+  fi
+
+  # Require: MediaTransport1 + state active + Sony/LDAC config
+  if [ "$has_iface" -eq 1 ] \
+     && [ "$state" = "active" ] \
+     && echo "$cfg_line" | grep -qE '45 1 0 0.*170 0'; then
+    if [ -n "$dev_mac" ] && bluetoothctl info "$dev_mac" 2>/dev/null | grep -q 'Connected: yes'; then
+      LDAC_FOUND=1
+      echo "   >>> LDAC active transport confirmed for connected device $dev_mac"
+    else
+      warn "   transport is LDAC+active but device $dev_mac not reported as Connected"
+    fi
   fi
 done
 
 if [ "$LDAC_FOUND" -eq 1 ]; then
-  info "LDAC transport detected - SUCCESS"
+  info "LDAC transport detected and active - SUCCESS"
   echo
   echo "-- PipeWire streams --"
   wpctl status -n 2>/dev/null | sed -n '/Streams:/,/^Video/p' || true
 else
-  warn "No LDAC transport detected yet."
+  warn "No active LDAC transport detected yet."
   echo "    If audio is playing on the PC, check:"
   echo "      journalctl --user -u wireplumber -b | grep -iE 'ldac|a2dp|bluez'"
   echo "      journalctl -b -u bluetooth | grep -iE 'endpoint|a2dp'"

@@ -3,25 +3,29 @@
 # Reverses install.sh. Does NOT touch /usr/lib/spa-0.2 or WirePlumber defaults.
 #
 # Usage:
-#   ./uninstall.sh                # remove drop-in, overlay, libldacdec; keep build dirs
-#   ./uninstall.sh --purge        # also remove build dirs and install notes
-#   ./uninstall.sh --no-package   # skip pacman -Rns libldacdec
+#   ./uninstall.sh                    # remove drop-in, overlay, libldacdec; keep build dirs
+#   ./uninstall.sh --purge            # also remove build dirs and install notes
+#   ./uninstall.sh --no-package       # skip pacman -Rns libldacdec
+#   ./uninstall.sh --force-legacy     # remove legacy pipewire.service drop-ins (off by default)
 
 set -euo pipefail
 
-VERSION="0.1.0"
+VERSION="0.2.0"
 PURGE=0
 REMOVE_PKG=1
+FORCE_LEGACY=0
 
 for arg in "$@"; do
   case "$arg" in
-    --purge)      PURGE=1 ;;
-    --no-package) REMOVE_PKG=0 ;;
+    --purge)        PURGE=1 ;;
+    --no-package)   REMOVE_PKG=0 ;;
+    --force-legacy) FORCE_LEGACY=1 ;;
     -h|--help)
       cat <<'HLP'
-Usage: uninstall.sh [--purge] [--no-package]
-  --purge       Also remove ~/build-pipewire, ~/build-libldacdec, ~/ldac-install-notes
-  --no-package  Do not run pacman -Rns libldacdec
+Usage: uninstall.sh [--purge] [--no-package] [--force-legacy]
+  --purge         Also remove ~/build-pipewire, ~/build-libldacdec, ~/ldac-install-notes
+  --no-package    Do not run pacman -Rns libldacdec
+  --force-legacy  Also remove legacy pipewire.service drop-ins if present
 HLP
       exit 0 ;;
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
@@ -40,7 +44,7 @@ warn() { printf '\n!!! %s\n' "$*" >&2; }
 
 info "pipewire-ldac-receiver uninstall v${VERSION}"
 
-# 1. WirePlumber drop-in
+# 1. WirePlumber drop-in (ours)
 if [ -f "$DROPIN_FILE" ]; then
   info "Removing drop-in: $DROPIN_FILE"
   rm -fv "$DROPIN_FILE"
@@ -49,15 +53,24 @@ else
   warn "drop-in not present: $DROPIN_FILE"
 fi
 
-# Also clean up any legacy pipewire.service drop-ins if present
+# Legacy pipewire.service drop-ins — warn only unless --force-legacy
+LEGACY_FILES=()
 for legacy in "$HOME/.config/systemd/user/pipewire.service.d/ldac-test.conf" \
               "$HOME/.config/systemd/user/pipewire.service.d/ldac.conf"; do
-  if [ -f "$legacy" ]; then
-    warn "Legacy drop-in detected: $legacy"
-    rm -fv "$legacy"
-  fi
+  [ -f "$legacy" ] && LEGACY_FILES+=("$legacy")
 done
-rmdir "$HOME/.config/systemd/user/pipewire.service.d" 2>/dev/null || true
+if [ "${#LEGACY_FILES[@]}" -gt 0 ]; then
+  for legacy in "${LEGACY_FILES[@]}"; do
+    if [ "$FORCE_LEGACY" -eq 1 ]; then
+      info "Removing legacy drop-in: $legacy"
+      rm -fv "$legacy"
+    else
+      warn "Legacy drop-in present but NOT removed: $legacy"
+      warn "  Use --force-legacy to remove, or delete manually."
+    fi
+  done
+  [ "$FORCE_LEGACY" -eq 1 ] && rmdir "$HOME/.config/systemd/user/pipewire.service.d" 2>/dev/null || true
+fi
 
 # 2. Overlay
 if [ -d "$OVERLAY_DIR" ]; then
@@ -68,7 +81,7 @@ else
   warn "overlay not present: $OVERLAY_DIR"
 fi
 
-# 3. Systemd reload + restart
+# 3. Reload + restart
 info "Reloading systemd user units and restarting WirePlumber"
 systemctl --user daemon-reload
 systemctl --user restart wireplumber.service || warn "wireplumber restart failed"
