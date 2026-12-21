@@ -8,7 +8,7 @@
 
 set -euo pipefail
 
-VERSION="0.2.0"
+VERSION="0.2.1"
 OVERLAY_DIR="${HOME}/.local/lib/pipewire-spa-test"
 OVERLAY_SO="${OVERLAY_DIR}/bluez5/libspa-codec-bluez5-ldac.so"
 BUILD_PW="${HOME}/build-pipewire"
@@ -20,7 +20,8 @@ die()  { printf '\n!!! %s\n' "$*" >&2; exit 1; }
 info "pipewire-ldac-receiver rebuild v${VERSION}"
 
 [ "$(id -u)" -ne 0 ] || die "Do not run as root."
-for c in pacman meson ninja gcc curl pkg-config spa-inspect nm sha256sum install; do
+for c in pacman meson ninja gcc curl pkg-config spa-inspect nm sha256sum install \
+         systemctl busctl bluetoothctl; do
   command -v "$c" >/dev/null 2>&1 || die "missing command: $c"
 done
 pkg-config --exists ldacBT-dec || die "ldacBT-dec not found; run install.sh first"
@@ -50,6 +51,17 @@ if [ -d build ]; then
   mv build "$PREV"
 fi
 
+build_failed() {
+  local msg="$1"
+  warn "$msg"
+  rm -rf build
+  if [ -n "$PREV" ] && [ -d "$PREV" ]; then
+    mv "$PREV" build
+    info "Previous build dir restored from $PREV"
+  fi
+  die "$msg"
+}
+
 info "Meson setup"
 if ! ( meson setup build \
         -Dbluez5=enabled \
@@ -61,21 +73,19 @@ if ! ( meson setup build \
         -Ddocs=disabled \
         -Dman=disabled \
         2>&1 | tee "$MESON_OUT" ); then
-  warn "meson setup failed; restoring previous build dir"
-  rm -rf build
-  if [ -n "$PREV" ] && [ -d "$PREV" ]; then
-    mv "$PREV" build
-    info "Previous build dir restored: $PREV -> build"
-  fi
-  die "meson setup failed; see $MESON_OUT"
+  build_failed "meson setup failed; see $MESON_OUT"
 fi
-[ -n "$PREV" ] && rm -rf "$PREV"
 
 grep -qE 'LDAC DEC[[:space:]]*:[[:space:]]*YES' "$MESON_OUT" \
-  || die "LDAC DEC not enabled in meson output"
+  || build_failed "LDAC DEC not enabled in meson output"
 
 info "Building libspa-codec-bluez5-ldac.so"
-ninja -C "${SRC_DIR}/build" spa/plugins/bluez5/libspa-codec-bluez5-ldac.so
+if ! ninja -C build spa/plugins/bluez5/libspa-codec-bluez5-ldac.so; then
+  build_failed "ninja build failed"
+fi
+
+# Only after ninja succeeds, remove previous build
+[ -n "$PREV" ] && rm -rf "$PREV"
 
 PLUGIN_SO="${SRC_DIR}/build/spa/plugins/bluez5/libspa-codec-bluez5-ldac.so"
 [ -f "$PLUGIN_SO" ] || die "plugin .so not produced"
@@ -100,7 +110,36 @@ info "Restarting WirePlumber"
 systemctl --user restart wireplumber.service
 sleep 1
 WP_PID="$(systemctl --user show wireplumber.service -p MainPID --value)"
-grep -qE "$OVERLAY_DIR|libldacBT_dec" "/proc/${WP_PID}/maps" \
-  || die "plugin not visible in WirePlumber maps after rebuild"
+MAPS="/proc/${WP_PID}/maps"
+grep -Fq "$OVERLAY_DIR" "$MAPS" \
+  || die "LDAC SPA plugin not loaded into WirePlumber after rebuild"
+grep -Fq "libldacBT_dec" "$MAPS" \
+  || die "LDAC decoder library not loaded into WirePlumber after rebuild"
+info "Plugin and decoder both confirmed loaded in WirePlumber"
 
-info "Rebuild complete. Reconnect the phone to renegotiate LDAC."
+# --- Best-effort transport verification (no prompt) --------------------------
+info "Checking for active LDAC transport (device must be reconnected after PipeWire update)"
+LDAC_FOUND=0
+mapfile -t OBJS < <(busctl tree org.bluez 2>/dev/null \
+                    | grep -oE '/org/bluez/hci[0-9]+/dev_[^ ]+/fd[0-9]+' || true)
+for obj in "${OBJS[@]}"; do
+  intro="$(busctl introspect org.bluez "$obj" 2>/dev/null || true)"
+  [ -z "$intro" ] && continue
+  has_iface=0; echo "$intro" | grep -q 'org.bluez.MediaTransport1' && has_iface=1
+  state="$(echo "$intro" | grep -oE '\.State[[:space:]]+.*' | awk '{print $3}' | tr -d '"' || true)"
+  cfg_line="$(echo "$intro" | grep -oE '\.Configuration[[:space:]]+.*' || true)"
+  dev_mac="$(echo "$obj" | grep -oE 'dev_[0-9A-Fa-f_]+' | sed 's/^dev_//; s/_/:/g' | tr 'a-f' 'A-F' || true)"
+  if [ "$has_iface" -eq 1 ] && [ "$state" = "active" ] \
+     && echo "$cfg_line" | grep -qE '45 1 0 0.*170 0'; then
+    if [ -n "$dev_mac" ] && bluetoothctl info "$dev_mac" 2>/dev/null | grep -q 'Connected: yes'; then
+      LDAC_FOUND=1
+      info "Active LDAC transport confirmed for $dev_mac"
+    fi
+  fi
+done
+
+if [ "$LDAC_FOUND" -eq 0 ]; then
+  warn "No active LDAC transport yet — reconnect the phone to renegotiate LDAC."
+fi
+
+info "Rebuild complete."

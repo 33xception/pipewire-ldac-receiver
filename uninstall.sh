@@ -10,7 +10,7 @@
 
 set -euo pipefail
 
-VERSION="0.2.0"
+VERSION="0.2.1"
 PURGE=0
 REMOVE_PKG=1
 FORCE_LEGACY=0
@@ -44,10 +44,35 @@ warn() { printf '\n!!! %s\n' "$*" >&2; }
 
 info "pipewire-ldac-receiver uninstall v${VERSION}"
 
-# 1. WirePlumber drop-in (ours)
+# Expected content we would have written, used to identify our own backups
+EXPECTED_DROPIN="Environment=\"SPA_PLUGIN_DIR=${OVERLAY_DIR}:/usr/lib/spa-0.2\""
+
+# 1. WirePlumber drop-in (ours) + restore backup if a non-ours one exists
 if [ -f "$DROPIN_FILE" ]; then
   info "Removing drop-in: $DROPIN_FILE"
   rm -fv "$DROPIN_FILE"
+
+  mapfile -t BACKUPS < <(command ls -1t "${DROPIN_FILE}".bak.* 2>/dev/null || true)
+  if [ "${#BACKUPS[@]}" -gt 0 ]; then
+    RESTORED=0
+    for b in "${BACKUPS[@]}"; do
+      if grep -Fq "$EXPECTED_DROPIN" "$b"; then
+        # Our own config from a prior install.sh run — not worth restoring
+        continue
+      else
+        info "Restoring previous drop-in from backup: $b"
+        cp -fv "$b" "$DROPIN_FILE"
+        RESTORED=1
+        break
+      fi
+    done
+    # Clean up all backups
+    for b in "${BACKUPS[@]}"; do
+      rm -fv "$b"
+    done
+    [ "$RESTORED" -eq 0 ] && info "All backups matched our own config; nothing to restore"
+  fi
+
   rmdir "$DROPIN_DIR" 2>/dev/null || true
 else
   warn "drop-in not present: $DROPIN_FILE"
