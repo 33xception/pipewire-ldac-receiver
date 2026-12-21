@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
 # pipewire-ldac-receiver/rebuild.sh
 # Rebuilds libspa-codec-bluez5-ldac.so to match the CURRENTLY installed
-# PipeWire version. Run this after any PipeWire update.
-#
-# Does NOT touch libldacdec.
-# Does NOT touch the WirePlumber drop-in.
+# PipeWire version. Run after a PipeWire update.
 
 set -euo pipefail
 
-VERSION="0.2.1"
+VERSION="0.2.2"
+MARKER="pipewire-ldac-receiver"
 OVERLAY_DIR="${HOME}/.local/lib/pipewire-spa-test"
 OVERLAY_SO="${OVERLAY_DIR}/bluez5/libspa-codec-bluez5-ldac.so"
 BUILD_PW="${HOME}/build-pipewire"
@@ -17,7 +15,7 @@ info() { printf '\n==> %s\n' "$*"; }
 warn() { printf '\n!!! %s\n' "$*" >&2; }
 die()  { printf '\n!!! %s\n' "$*" >&2; exit 1; }
 
-info "pipewire-ldac-receiver rebuild v${VERSION}"
+info "${MARKER} rebuild v${VERSION}"
 
 [ "$(id -u)" -ne 0 ] || die "Do not run as root."
 for c in pacman meson ninja gcc curl pkg-config spa-inspect nm sha256sum install \
@@ -84,12 +82,15 @@ if ! ninja -C build spa/plugins/bluez5/libspa-codec-bluez5-ldac.so; then
   build_failed "ninja build failed"
 fi
 
-# Only after ninja succeeds, remove previous build
 [ -n "$PREV" ] && rm -rf "$PREV"
 
 PLUGIN_SO="${SRC_DIR}/build/spa/plugins/bluez5/libspa-codec-bluez5-ldac.so"
 [ -f "$PLUGIN_SO" ] || die "plugin .so not produced"
-ldd "$PLUGIN_SO" | grep -q 'libldacBT_dec\.so' || die "not linked against decoder"
+LDD_OUT="$(ldd "$PLUGIN_SO")"
+echo "$LDD_OUT" | grep -q 'libldacBT_dec\.so => ' \
+  || die "not linked against decoder"
+! echo "$LDD_OUT" | grep -q 'not found' \
+  || die "unresolved shared library dependency in plugin"
 nm -D --defined-only "$PLUGIN_SO" | grep -q spa_handle_factory_enum \
   || die "spa_handle_factory_enum symbol missing"
 
@@ -97,7 +98,7 @@ OLD_SHA="$(sha256sum "$OVERLAY_SO" | awk '{print $1}')"
 NEW_SHA="$(sha256sum "$PLUGIN_SO"  | awk '{print $1}')"
 info "Overlay sha256 before: $OLD_SHA"
 info "New plugin sha256:     $NEW_SHA"
-[ "$OLD_SHA" = "$NEW_SHA" ] && info "Plugin binary unchanged (same PipeWire version?)"
+[ "$OLD_SHA" = "$NEW_SHA" ] && info "Plugin binary unchanged"
 
 info "Updating overlay"
 install -m 0755 "$PLUGIN_SO" "$OVERLAY_SO"
@@ -112,13 +113,12 @@ sleep 1
 WP_PID="$(systemctl --user show wireplumber.service -p MainPID --value)"
 MAPS="/proc/${WP_PID}/maps"
 grep -Fq "$OVERLAY_DIR" "$MAPS" \
-  || die "LDAC SPA plugin not loaded into WirePlumber after rebuild"
+  || die "LDAC SPA plugin not loaded into WirePlumber"
 grep -Fq "libldacBT_dec" "$MAPS" \
-  || die "LDAC decoder library not loaded into WirePlumber after rebuild"
+  || die "LDAC decoder library not loaded into WirePlumber"
 info "Plugin and decoder both confirmed loaded in WirePlumber"
 
-# --- Best-effort transport verification (no prompt) --------------------------
-info "Checking for active LDAC transport (device must be reconnected after PipeWire update)"
+info "Checking for active LDAC transport"
 LDAC_FOUND=0
 mapfile -t OBJS < <(busctl tree org.bluez 2>/dev/null \
                     | grep -oE '/org/bluez/hci[0-9]+/dev_[^ ]+/fd[0-9]+' || true)
@@ -139,7 +139,7 @@ for obj in "${OBJS[@]}"; do
 done
 
 if [ "$LDAC_FOUND" -eq 0 ]; then
-  warn "No active LDAC transport yet — reconnect the phone to renegotiate LDAC."
+  warn "No active LDAC transport yet - reconnect the phone to renegotiate LDAC"
 fi
 
 info "Rebuild complete."

@@ -4,11 +4,12 @@
 # on Arch Linux with PipeWire + WirePlumber.
 #
 # Undo:    ./uninstall.sh
-# Rebuild: ./rebuild.sh   (after a PipeWire update)
+# Rebuild: ./rebuild.sh
 
 set -euo pipefail
 
-VERSION="0.2.1"
+VERSION="0.2.2"
+MARKER="pipewire-ldac-receiver"
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 NOTES_DIR="${HOME}/ldac-install-notes"
@@ -22,17 +23,17 @@ DROPIN_DIR="${HOME}/.config/systemd/user/wireplumber.service.d"
 DROPIN_FILE="${DROPIN_DIR}/ldac.conf"
 BUILD_LIB="${HOME}/build-libldacdec"
 BUILD_PW="${HOME}/build-pipewire"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/${MARKER}"
+STATE_FILE="${STATE_DIR}/state"
 
 info()  { printf '\n==> %s\n' "$*"; }
 warn()  { printf '\n!!! %s\n' "$*" >&2; }
 die()   { printf '\n!!! %s\n' "$*" >&2; exit 1; }
 require_cmd() { command -v "$1" >/dev/null 2>&1 || die "missing command: $1"; }
 
-info "pipewire-ldac-receiver install v${VERSION}"
+info "${MARKER} install v${VERSION}"
 
-# --- 0. Preflight ------------------------------------------------------------
-info "Preflight"
-[ "$(id -u)" -ne 0 ] || die "Do not run as root; makepkg will refuse. Run as your normal user."
+[ "$(id -u)" -ne 0 ] || die "Do not run as root; makepkg will refuse."
 for c in pacman git makepkg gcc make meson ninja patchelf pkg-config curl \
          spa-inspect bluetoothctl busctl systemctl nm sha256sum ldd install; do
   require_cmd "$c"
@@ -46,19 +47,13 @@ PW_VER="$(printf '%s' "$PW_PKG_VER" | sed -E 's/^[0-9]+://; s/-[0-9][0-9.]*$//')
 info "Installed PipeWire: ${PW_PKG_VER} (parsed: ${PW_VER})"
 
 systemctl --user is-active --quiet wireplumber.service \
-  || warn "WirePlumber is not currently active; it will be started/restarted"
+  || warn "WirePlumber is not currently active"
 
-# Legacy drop-in detection (warn only, never remove)
 for f in "$HOME/.config/systemd/user/pipewire.service.d/ldac-test.conf" \
          "$HOME/.config/systemd/user/pipewire.service.d/ldac.conf"; do
-  if [ -f "$f" ]; then
-    warn "Legacy pipewire.service drop-in present: $f"
-    warn "  NOT needed by this installer and may shadow the plugin."
-    warn "  Consider removing it manually (see uninstall.sh --force-legacy)."
-  fi
+  [ -f "$f" ] && warn "Legacy pipewire.service drop-in present: $f (see uninstall.sh --force-legacy)"
 done
 
-# --- Helpers -----------------------------------------------------------------
 verify_libldacdec() {
   pkg-config --exists ldacBT-dec || return 1
   [ -f /usr/lib/libldacBT_dec.so ] || return 1
@@ -78,6 +73,8 @@ EOF
 
 apply_pkgbuild_fix() {
   local pb="$1"
+  # Upstream PKGBUILD builds the CLI demo (`make ldacdec`), whose -lldacdec
+  # propagates to libldacdec.so and creates a circular link failure.
   if grep -qE '^[[:space:]]*make ldacdec[[:space:]]*$' "$pb"; then
     [ -f "${pb}.orig" ] || cp -n "$pb" "${pb}.orig"
     sed -i -E 's|^([[:space:]]*)make ldacdec[[:space:]]*$|\1make libldacdec.so|' "$pb"
@@ -90,15 +87,24 @@ apply_pkgbuild_fix() {
 verify_wireplumber_maps() {
   local maps="/proc/${1}/maps"
   grep -Fq "$OVERLAY_DIR" "$maps" \
-    || die "LDAC SPA plugin not loaded into WirePlumber (check: journalctl --user -u wireplumber -b)"
+    || die "LDAC SPA plugin not loaded into WirePlumber"
   grep -Fq "libldacBT_dec" "$maps" \
     || die "LDAC decoder library not loaded into WirePlumber"
   info "Plugin and decoder both confirmed loaded in WirePlumber"
 }
 
-# --- 1. libldacdec -----------------------------------------------------------
+# Only wireplumber.service needs SPA_PLUGIN_DIR; pipewire.service does not.
+# Verified by ablation during development.
+
 info "Step 1: libldacdec"
 
+PREV_INSTALLED_LIB=no
+if [ -f "$STATE_FILE" ]; then
+  PREV_VAL="$(grep -oE '^installed_libldacdec=.*' "$STATE_FILE" | cut -d= -f2 || true)"
+  [ -n "${PREV_VAL:-}" ] && PREV_INSTALLED_LIB="$PREV_VAL"
+fi
+
+INSTALLED_LIB=0
 NEED_LIB_BUILD=1
 if pacman -Q libldacdec >/dev/null 2>&1; then
   if verify_libldacdec; then
@@ -123,11 +129,23 @@ if [ "$NEED_LIB_BUILD" -eq 1 ]; then
   info "Building and installing libldacdec (sudo password prompt expected)"
   ( cd "$BUILD_LIB" && LDFLAGS="" makepkg -siC )
   verify_libldacdec || die "libldacdec built but verification failed"
+  INSTALLED_LIB=1
 fi
+
+if [ "$INSTALLED_LIB" -eq 1 ] || [ "$PREV_INSTALLED_LIB" = "yes" ]; then
+  FINAL_INSTALLED_LIB=yes
+else
+  FINAL_INSTALLED_LIB=no
+fi
+
+mkdir -p "$STATE_DIR"
+{
+  echo "installed_libldacdec=${FINAL_INSTALLED_LIB}"
+  echo "version=${VERSION}"
+} > "$STATE_FILE"
 
 info "libldacdec OK: $(pkg-config --modversion ldacBT-dec)"
 
-# --- 2. Build only the LDAC SPA plugin ---------------------------------------
 info "Step 2: LDAC SPA plugin (PipeWire ${PW_VER})"
 SRC_DIR="${BUILD_PW}/pipewire-${PW_VER}"
 TARBALL="${BUILD_PW}/pipewire-${PW_VER}.tar.gz"
@@ -175,42 +193,44 @@ if ! ( meson setup build \
 fi
 
 grep -qE 'LDAC DEC[[:space:]]*:[[:space:]]*YES' "$MESON_OUT" \
-  || build_failed "LDAC DEC not enabled in meson output; see $MESON_OUT"
+  || build_failed "LDAC DEC not enabled in meson output"
 grep -qE 'ldacbt-dec found:[[:space:]]*YES' "$MESON_OUT" \
-  || build_failed "ldacbt-dec dependency not found; is pkg-config working?"
+  || build_failed "ldacbt-dec dependency not found"
 
 info "Building only libspa-codec-bluez5-ldac.so"
 if ! ninja -C build spa/plugins/bluez5/libspa-codec-bluez5-ldac.so; then
   build_failed "ninja build failed"
 fi
 
-# Only now that everything succeeded, remove the previous build
 [ -n "$PREV" ] && rm -rf "$PREV"
 
 PLUGIN_SO="${SRC_DIR}/build/spa/plugins/bluez5/libspa-codec-bluez5-ldac.so"
 [ -f "$PLUGIN_SO" ] || die "plugin .so not produced"
-ldd "$PLUGIN_SO" | grep -q 'libldacBT_dec\.so' || die "plugin not linked against decoder"
+LDD_OUT="$(ldd "$PLUGIN_SO")"
+echo "$LDD_OUT" | grep -q 'libldacBT_dec\.so => ' \
+  || die "plugin not linked against decoder"
+! echo "$LDD_OUT" | grep -q 'not found' \
+  || die "unresolved shared library dependency in plugin"
 nm -D --defined-only "$PLUGIN_SO" | grep -q spa_handle_factory_enum \
   || die "spa_handle_factory_enum symbol missing"
 sha256sum "$PLUGIN_SO"
 
-# --- 3. Overlay (copy) -------------------------------------------------------
 info "Step 3: overlay"
 mkdir -p "$OVERLAY_DIR/bluez5"
 install -m 0755 "$PLUGIN_SO" "$OVERLAY_SO"
 sha256sum "$OVERLAY_SO"
 SPA_OUT="$(spa-inspect "$OVERLAY_SO" 2>&1)" \
-  || die "spa-inspect failed on overlay .so; check ldd on $OVERLAY_SO"
+  || die "spa-inspect failed on overlay .so"
 echo "$SPA_OUT" | grep -q "api.codec.bluez5.media.ldac" \
   || die "LDAC factory not found in spa-inspect output"
 
-# --- 4. WirePlumber drop-in --------------------------------------------------
 info "Step 4: WirePlumber SPA_PLUGIN_DIR drop-in"
 mkdir -p "$DROPIN_DIR"
 if [ -f "$DROPIN_FILE" ]; then
   cp -a "$DROPIN_FILE" "${DROPIN_FILE}.bak.$(date +%Y%m%d-%H%M%S)"
 fi
 cat > "$DROPIN_FILE" <<EOF
+# ${MARKER}
 [Service]
 Environment="SPA_PLUGIN_DIR=${OVERLAY_DIR}:/usr/lib/spa-0.2"
 EOF
@@ -218,22 +238,19 @@ cat "$DROPIN_FILE"
 systemctl --user daemon-reload
 systemctl --user show wireplumber.service -p Environment -p DropInPaths
 
-# --- 5. Restart + verify -----------------------------------------------------
-info "Step 5: restart WirePlumber and verify plugin load"
+info "Step 5: restart WirePlumber"
 systemctl --user restart wireplumber.service
 sleep 1
 WP_PID="$(systemctl --user show wireplumber.service -p MainPID --value)"
 info "WirePlumber PID: $WP_PID"
 verify_wireplumber_maps "$WP_PID"
 
-# --- 6. Reconnect + LDAC transport verification ------------------------------
 cat <<'PROMPT'
 
 ============================================================
 ACTION REQUIRED: reconnect your phone
 
   1. Power-cycle Bluetooth:  bluetoothctl power off; sleep 2; bluetoothctl power on
-     (or toggle Bluetooth off/on on the phone)
   2. Reconnect the phone to this PC.
   3. Start playing audio on the phone.
   4. Press Enter here to run the LDAC verification.
@@ -244,7 +261,7 @@ read -r -p "Press Enter when the phone is reconnected and playing... " _
 
 CONNECTED_DEVS="$(bluetoothctl devices Connected 2>/dev/null | awk '{print $2}' || true)"
 if [ -z "$CONNECTED_DEVS" ]; then
-  warn "No Bluetooth device currently connected; LDAC verification may fail"
+  warn "No Bluetooth device currently connected"
 else
   info "Connected device(s): $(echo "$CONNECTED_DEVS" | tr '\n' ' ')"
 fi
@@ -273,7 +290,7 @@ for obj in "${OBJS[@]}"; do
   echo
   echo "-- $obj --"
   echo "   device:  ${dev_mac:-unknown}"
-  echo "   iface:   $([ "$has_iface" -eq 1 ] && echo 'MediaTransport1 ✓' || echo 'MISSING')"
+  echo "   iface:   $([ "$has_iface" -eq 1 ] && echo 'MediaTransport1' || echo 'MISSING')"
   echo "   codec:   ${codec:-?}"
   echo "   state:   ${state:-?}"
   [ -n "$cfg_line" ] && echo "   config:  $cfg_line"
@@ -301,12 +318,11 @@ if [ "$LDAC_FOUND" -eq 1 ]; then
   wpctl status -n 2>/dev/null | sed -n '/Streams:/,/^Video/p' || true
 else
   warn "No active LDAC transport detected yet."
-  echo "    If audio is playing on the PC, check:"
-  echo "      journalctl --user -u wireplumber -b | grep -iE 'ldac|a2dp|bluez'"
-  echo "      journalctl -b -u bluetooth | grep -iE 'endpoint|a2dp'"
-  echo "      pactl list cards | awk '/bluez_card/{p=1} p'"
+  echo "    journalctl --user -u wireplumber -b | grep -iE 'ldac|a2dp|bluez'"
+  echo "    journalctl -b -u bluetooth | grep -iE 'endpoint|a2dp'"
+  echo "    pactl list cards | awk '/bluez_card/{p=1} p'"
 fi
 
 info "Install log: $LOG"
 info "Undo with:   ${SELF_DIR}/uninstall.sh"
-info "Rebuild after PipeWire updates: ${SELF_DIR}/rebuild.sh"
+info "Rebuild:     ${SELF_DIR}/rebuild.sh"
