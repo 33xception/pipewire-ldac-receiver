@@ -8,7 +8,7 @@
 
 set -euo pipefail
 
-VERSION="0.2.2"
+VERSION="0.2.3"
 MARKER="pipewire-ldac-receiver"
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -54,6 +54,25 @@ for f in "$HOME/.config/systemd/user/pipewire.service.d/ldac-test.conf" \
   [ -f "$f" ] && warn "Legacy pipewire.service drop-in present: $f (see uninstall.sh --force-legacy)"
 done
 
+read_state() {
+  local key="$1" default="$2" v
+  v="$(grep -oE "^${key}=.*" "$STATE_FILE" 2>/dev/null | cut -d= -f2 || true)"
+  printf '%s' "${v:-$default}"
+}
+
+write_state() {
+  local lib="$1" complete="$2"
+  mkdir -p "$STATE_DIR"
+  {
+    echo "installed_libldacdec=${lib}"
+    echo "install_complete=${complete}"
+    echo "version=${VERSION}"
+  } > "$STATE_FILE"
+}
+
+PREV_LIB="$(read_state installed_libldacdec no)"
+PREV_COMPLETE="$(read_state install_complete no)"
+
 verify_libldacdec() {
   pkg-config --exists ldacBT-dec || return 1
   [ -f /usr/lib/libldacBT_dec.so ] || return 1
@@ -86,7 +105,7 @@ apply_pkgbuild_fix() {
 
 verify_wireplumber_maps() {
   local maps="/proc/${1}/maps"
-  grep -Fq "$OVERLAY_DIR" "$maps" \
+  grep -Fq "$OVERLAY_SO" "$maps" \
     || die "LDAC SPA plugin not loaded into WirePlumber"
   grep -Fq "libldacBT_dec" "$maps" \
     || die "LDAC decoder library not loaded into WirePlumber"
@@ -98,13 +117,6 @@ verify_wireplumber_maps() {
 
 info "Step 1: libldacdec"
 
-PREV_INSTALLED_LIB=no
-if [ -f "$STATE_FILE" ]; then
-  PREV_VAL="$(grep -oE '^installed_libldacdec=.*' "$STATE_FILE" | cut -d= -f2 || true)"
-  [ -n "${PREV_VAL:-}" ] && PREV_INSTALLED_LIB="$PREV_VAL"
-fi
-
-INSTALLED_LIB=0
 NEED_LIB_BUILD=1
 if pacman -Q libldacdec >/dev/null 2>&1; then
   if verify_libldacdec; then
@@ -119,6 +131,7 @@ if [ -d "$BUILD_LIB/.git" ] && [ -f "$BUILD_LIB/PKGBUILD" ]; then
   apply_pkgbuild_fix "$BUILD_LIB/PKGBUILD"
 fi
 
+INSTALLED_LIB=0
 if [ "$NEED_LIB_BUILD" -eq 1 ]; then
   if [ ! -d "$BUILD_LIB/.git" ]; then
     git clone https://aur.archlinux.org/libldacdec.git "$BUILD_LIB"
@@ -130,19 +143,9 @@ if [ "$NEED_LIB_BUILD" -eq 1 ]; then
   ( cd "$BUILD_LIB" && LDFLAGS="" makepkg -siC )
   verify_libldacdec || die "libldacdec built but verification failed"
   INSTALLED_LIB=1
+  # Record ownership the moment we install; survives a later failure.
+  write_state yes "$PREV_COMPLETE"
 fi
-
-if [ "$INSTALLED_LIB" -eq 1 ] || [ "$PREV_INSTALLED_LIB" = "yes" ]; then
-  FINAL_INSTALLED_LIB=yes
-else
-  FINAL_INSTALLED_LIB=no
-fi
-
-mkdir -p "$STATE_DIR"
-{
-  echo "installed_libldacdec=${FINAL_INSTALLED_LIB}"
-  echo "version=${VERSION}"
-} > "$STATE_FILE"
 
 info "libldacdec OK: $(pkg-config --modversion ldacBT-dec)"
 
@@ -244,6 +247,11 @@ sleep 1
 WP_PID="$(systemctl --user show wireplumber.service -p MainPID --value)"
 info "WirePlumber PID: $WP_PID"
 verify_wireplumber_maps "$WP_PID"
+
+# Installation is now functionally complete. Mark it before the interactive step.
+FINAL_LIB="$PREV_LIB"
+[ "$INSTALLED_LIB" -eq 1 ] && FINAL_LIB="yes"
+write_state "$FINAL_LIB" yes
 
 cat <<'PROMPT'
 

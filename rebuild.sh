@@ -5,7 +5,7 @@
 
 set -euo pipefail
 
-VERSION="0.2.2"
+VERSION="0.2.3"
 MARKER="pipewire-ldac-receiver"
 OVERLAY_DIR="${HOME}/.local/lib/pipewire-spa-test"
 OVERLAY_SO="${OVERLAY_DIR}/bluez5/libspa-codec-bluez5-ldac.so"
@@ -76,6 +76,8 @@ fi
 
 grep -qE 'LDAC DEC[[:space:]]*:[[:space:]]*YES' "$MESON_OUT" \
   || build_failed "LDAC DEC not enabled in meson output"
+grep -qE 'ldacbt-dec found:[[:space:]]*YES' "$MESON_OUT" \
+  || build_failed "ldacbt-dec dependency not found"
 
 info "Building libspa-codec-bluez5-ldac.so"
 if ! ninja -C build spa/plugins/bluez5/libspa-codec-bluez5-ldac.so; then
@@ -112,7 +114,7 @@ systemctl --user restart wireplumber.service
 sleep 1
 WP_PID="$(systemctl --user show wireplumber.service -p MainPID --value)"
 MAPS="/proc/${WP_PID}/maps"
-grep -Fq "$OVERLAY_DIR" "$MAPS" \
+grep -Fq "$OVERLAY_SO" "$MAPS" \
   || die "LDAC SPA plugin not loaded into WirePlumber"
 grep -Fq "libldacBT_dec" "$MAPS" \
   || die "LDAC decoder library not loaded into WirePlumber"

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # pipewire-ldac-receiver/uninstall.sh
-# Reverses install.sh. Only removes libldacdec if the installer installed it
-# (per the state file). Never modifies /usr/lib/spa-0.2.
+# Reverses install.sh. Only removes libldacdec if this project installed it.
+# Never modifies /usr/lib/spa-0.2.
 
 set -euo pipefail
 
-VERSION="0.2.2"
+VERSION="0.2.3"
 MARKER="pipewire-ldac-receiver"
 PURGE=0
 REMOVE_PKG=1
@@ -29,6 +29,7 @@ HLP
 done
 
 OVERLAY_DIR="${HOME}/.local/lib/pipewire-spa-test"
+OVERLAY_SO="${OVERLAY_DIR}/bluez5/libspa-codec-bluez5-ldac.so"
 DROPIN_DIR="${HOME}/.config/systemd/user/wireplumber.service.d"
 DROPIN_FILE="${DROPIN_DIR}/ldac.conf"
 BUILD_LIB="${HOME}/build-libldacdec"
@@ -49,6 +50,12 @@ is_ours() {
   grep -Fq "$MARKER" "$f" && return 0
   grep -Fq "$EXPECTED_LINE" "$f" && return 0
   return 1
+}
+
+read_state() {
+  local key="$1" default="$2" v
+  v="$(grep -oE "^${key}=.*" "$STATE_FILE" 2>/dev/null | cut -d= -f2 || true)"
+  printf '%s' "${v:-$default}"
 }
 
 if [ -f "$DROPIN_FILE" ]; then
@@ -101,33 +108,36 @@ if [ "${#LEGACY_FILES[@]}" -gt 0 ]; then
   [ "$FORCE_LEGACY" -eq 1 ] && rmdir "$HOME/.config/systemd/user/pipewire.service.d" 2>/dev/null || true
 fi
 
-if [ -d "$OVERLAY_DIR" ]; then
-  info "Removing overlay: $OVERLAY_DIR"
-  rm -rfv "$OVERLAY_DIR"
-  rmdir "$HOME/.local/lib" 2>/dev/null || true
+if [ -f "$OVERLAY_SO" ]; then
+  info "Removing plugin: $OVERLAY_SO"
+  rm -fv "$OVERLAY_SO"
 else
-  warn "overlay not present: $OVERLAY_DIR"
+  warn "plugin not present: $OVERLAY_SO"
 fi
+rmdir "$OVERLAY_DIR/bluez5" 2>/dev/null || true
+rmdir "$OVERLAY_DIR" 2>/dev/null || true
+rmdir "$HOME/.local/lib" 2>/dev/null || true
 
 info "Reloading systemd user units and restarting WirePlumber"
 systemctl --user daemon-reload
 systemctl --user restart wireplumber.service || warn "wireplumber restart failed"
 
-INSTALLED_LIB_BY_US=no
-if [ -f "$STATE_FILE" ]; then
-  STATE_VAL="$(grep -oE '^installed_libldacdec=.*' "$STATE_FILE" | cut -d= -f2 || true)"
-  [ -n "${STATE_VAL:-}" ] && INSTALLED_LIB_BY_US="$STATE_VAL"
-fi
+STATE_LIB="$(read_state installed_libldacdec no)"
+STATE_COMPLETE="$(read_state install_complete no)"
 
 if [ "$REMOVE_PKG" -eq 1 ]; then
   if ! pacman -Q libldacdec >/dev/null 2>&1; then
     warn "libldacdec not installed"
-  elif [ "$INSTALLED_LIB_BY_US" = "yes" ]; then
+  elif [ "$STATE_LIB" = "yes" ]; then
+    if [ "$STATE_COMPLETE" = "no" ]; then
+      warn "Previous install did not complete, but this project installed libldacdec"
+      warn "Removing it now"
+    fi
     info "Removing libldacdec (installed by ${MARKER})"
     sudo pacman -Rns libldacdec
   else
     warn "libldacdec was already installed before ${MARKER}; leaving it in place"
-    warn "  Pass --no-package to silence this, or remove manually if you want"
+    warn "  Use --no-package to silence, or remove manually"
   fi
 else
   warn "skipping pacman -Rns libldacdec (--no-package)"
