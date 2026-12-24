@@ -44,7 +44,7 @@ This project installs the minimum needed to receive LDAC:
 ## Quick start
 
 ```bash
-git clone https://example.invalid/your-user/pipewire-ldac-receiver.git
+git clone https://github.com/33xception/pipewire-ldac-receiver.git
 cd pipewire-ldac-receiver
 chmod +x install.sh uninstall.sh rebuild.sh
 
