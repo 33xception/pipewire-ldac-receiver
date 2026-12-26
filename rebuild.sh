@@ -25,6 +25,14 @@ done
 pkg-config --exists ldacBT-dec || die "ldacBT-dec not found; run install.sh first"
 [ -f "$OVERLAY_SO" ] || die "overlay .so not found; run install.sh first"
 
+# systemctl --user needs a user D-Bus session; fail early (before any builds)
+# when running over e.g. a bare SSH session.
+if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "${XDG_RUNTIME_DIR:-/nonexistent}" ]; then
+  die "XDG_RUNTIME_DIR is not set; run from a graphical/local session, not a bare SSH login"
+fi
+systemctl --user show-environment >/dev/null 2>&1 \
+  || die "cannot talk to the systemd user manager (no user D-Bus session?)"
+
 PW_PKG_VER="$(pacman -Q pipewire | awk '{print $2}')"
 PW_VER="$(printf '%s' "$PW_PKG_VER" | sed -E 's/^[0-9]+://; s/-[0-9][0-9.]*$//')"
 info "Installed PipeWire: ${PW_PKG_VER} (parsed: ${PW_VER})"
@@ -48,6 +56,16 @@ if [ -d build ]; then
   PREV="build.prev.$(date +%s)"
   mv build "$PREV"
 fi
+
+# If we are interrupted (Ctrl-C) or die mid-build, put the previous build dir
+# back so it is not orphaned and `build` is not left missing.
+cleanup_build() {
+  if [ -n "$PREV" ] && [ -d "$PREV" ] && [ ! -d build ]; then
+    mv "$PREV" build
+    warn "Interrupted; restored previous build dir from $PREV"
+  fi
+}
+trap cleanup_build EXIT
 
 build_failed() {
   local msg="$1"
@@ -85,15 +103,17 @@ if ! ninja -C build spa/plugins/bluez5/libspa-codec-bluez5-ldac.so; then
 fi
 
 [ -n "$PREV" ] && rm -rf "$PREV"
+PREV=""  # build succeeded; nothing left for the trap to restore
 
 PLUGIN_SO="${SRC_DIR}/build/spa/plugins/bluez5/libspa-codec-bluez5-ldac.so"
 [ -f "$PLUGIN_SO" ] || die "plugin .so not produced"
 LDD_OUT="$(ldd "$PLUGIN_SO")"
-echo "$LDD_OUT" | grep -q 'libldacBT_dec\.so => ' \
+grep -q 'libldacBT_dec\.so => ' <<<"$LDD_OUT" \
   || die "not linked against decoder"
-! echo "$LDD_OUT" | grep -q 'not found' \
+! grep -q 'not found' <<<"$LDD_OUT" \
   || die "unresolved shared library dependency in plugin"
-nm -D --defined-only "$PLUGIN_SO" | grep -q spa_handle_factory_enum \
+NM_OUT="$(nm -D --defined-only "$PLUGIN_SO")"
+grep -q spa_handle_factory_enum <<<"$NM_OUT" \
   || die "spa_handle_factory_enum symbol missing"
 
 OLD_SHA="$(sha256sum "$OVERLAY_SO" | awk '{print $1}')"
@@ -106,7 +126,7 @@ info "Updating overlay"
 install -m 0755 "$PLUGIN_SO" "$OVERLAY_SO"
 SPA_OUT="$(spa-inspect "$OVERLAY_SO" 2>&1)" \
   || die "spa-inspect failed on new overlay .so"
-echo "$SPA_OUT" | grep -q "api.codec.bluez5.media.ldac" \
+grep -q "api.codec.bluez5.media.ldac" <<<"$SPA_OUT" \
   || die "LDAC factory not found in spa-inspect output"
 
 info "Restarting WirePlumber"
@@ -121,19 +141,33 @@ grep -Fq "libldacBT_dec" "$MAPS" \
 info "Plugin and decoder both confirmed loaded in WirePlumber"
 
 info "Checking for active LDAC transport"
+# busctl get-property output is unambiguous: `s "active"`, `y 255`,
+# `ay 8 45 1 0 0 170 0 ...` (byte arrays are space-separated decimals).
+get_prop() {  # get_prop <obj> <prop> -> value without signature prefix
+  busctl get-property org.bluez "$1" org.bluez.MediaTransport1 "$2" 2>/dev/null \
+    | sed -E 's/^[a-y][svyay]*[[:space:]]+//' || true
+}
+
 LDAC_FOUND=0
 mapfile -t OBJS < <(busctl tree org.bluez 2>/dev/null \
                     | grep -oE '/org/bluez/hci[0-9]+/dev_[^ ]+/fd[0-9]+' || true)
 for obj in "${OBJS[@]}"; do
   intro="$(busctl introspect org.bluez "$obj" 2>/dev/null || true)"
   [ -z "$intro" ] && continue
-  has_iface=0; echo "$intro" | grep -q 'org.bluez.MediaTransport1' && has_iface=1
-  state="$(echo "$intro" | grep -oE '\.State[[:space:]]+.*' | awk '{print $3}' | tr -d '"' || true)"
-  cfg_line="$(echo "$intro" | grep -oE '\.Configuration[[:space:]]+.*' || true)"
+  has_iface=0
+  if grep -q 'org.bluez.MediaTransport1' <<<"$intro"; then has_iface=1; fi
+  state="$(get_prop "$obj" State | tr -d '"')"
+  cfg="$(get_prop "$obj" Configuration)"
   dev_mac="$(echo "$obj" | grep -oE 'dev_[0-9A-Fa-f_]+' | sed 's/^dev_//; s/_/:/g' | tr 'a-f' 'A-F' || true)"
-  if [ "$has_iface" -eq 1 ] && [ "$state" = "active" ] \
-     && echo "$cfg_line" | grep -qE '45 1 0 0.*170 0'; then
-    if [ -n "$dev_mac" ] && bluetoothctl info "$dev_mac" 2>/dev/null | grep -q 'Connected: yes'; then
+  # LDAC A2DP config: Sony vendor ID bytes 45 1 0 0 (0x0000012D LE) followed
+  # by LDAC codec ID 170 0 (0x00AA LE).
+  is_ldac=0
+  if grep -qE '(^| )45 1 0 0( |$)' <<<"$cfg" && grep -qE '(^| )170 0( |$)' <<<"$cfg"; then
+    is_ldac=1
+  fi
+  if [ "$has_iface" -eq 1 ] && [ "$state" = "active" ] && [ "$is_ldac" -eq 1 ]; then
+    BT_INFO="$(bluetoothctl info "$dev_mac" 2>/dev/null || true)"
+    if [ -n "$dev_mac" ] && grep -q 'Connected: yes' <<<"$BT_INFO"; then
       LDAC_FOUND=1
       info "Active LDAC transport confirmed for $dev_mac"
     fi

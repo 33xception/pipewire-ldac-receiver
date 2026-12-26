@@ -47,14 +47,18 @@ info "${MARKER} uninstall v${VERSION}"
 is_ours() {
   local f="$1"
   [ -f "$f" ] || return 1
-  grep -Fq "$MARKER" "$f" && return 0
-  grep -Fq "$EXPECTED_LINE" "$f" && return 0
+  # Match the exact comment line install.sh writes, not a bare substring, so
+  # an unrelated file that merely mentions the project name is not removed.
+  if grep -Fxq "# $MARKER" "$f"; then return 0; fi
+  if grep -Fxq "$EXPECTED_LINE" "$f"; then return 0; fi
   return 1
 }
 
 read_state() {
   local key="$1" default="$2" v
-  v="$(grep -oE "^${key}=.*" "$STATE_FILE" 2>/dev/null | cut -d= -f2 || true)"
+  # head -n1: state files are rewritten wholesale, but be defensive against
+  # duplicate keys so a malformed file can't produce a multi-line value.
+  v="$(grep -oE "^${key}=.*" "$STATE_FILE" 2>/dev/null | head -n1 | cut -d= -f2- || true)"
   printf '%s' "${v:-$default}"
 }
 
