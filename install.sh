@@ -56,7 +56,7 @@ done
 
 read_state() {
   local key="$1" default="$2" v
-  v="$(grep -oE "^${key}=.*" "$STATE_FILE" 2>/dev/null | cut -d= -f2 || true)"
+  v="$(grep -oE "^${key}=.*" "$STATE_FILE" 2>/dev/null | head -n1 | cut -d= -f2- || true)"
   printf '%s' "${v:-$default}"
 }
 
@@ -170,16 +170,18 @@ if [ -d build ]; then
   mv build "$PREV"
 fi
 
-build_failed() {
-  local msg="$1"
-  warn "$msg"
-  rm -rf build
+# On any early exit (error or Ctrl-C), put the previous build dir back.
+# PREV is cleared once the build succeeds.
+restore_build() {
   if [ -n "$PREV" ] && [ -d "$PREV" ]; then
+    rm -rf build
     mv "$PREV" build
-    info "Previous build dir restored from $PREV"
+    info "Previous build dir restored"
   fi
-  die "$msg"
 }
+trap restore_build EXIT
+
+build_failed() { die "$1"; }
 
 info "Meson setup"
 if ! ( meson setup build \
@@ -206,15 +208,17 @@ if ! ninja -C build spa/plugins/bluez5/libspa-codec-bluez5-ldac.so; then
 fi
 
 [ -n "$PREV" ] && rm -rf "$PREV"
+PREV=""
 
 PLUGIN_SO="${SRC_DIR}/build/spa/plugins/bluez5/libspa-codec-bluez5-ldac.so"
 [ -f "$PLUGIN_SO" ] || die "plugin .so not produced"
 LDD_OUT="$(ldd "$PLUGIN_SO")"
-echo "$LDD_OUT" | grep -q 'libldacBT_dec\.so => ' \
+grep -q 'libldacBT_dec\.so => ' <<<"$LDD_OUT" \
   || die "plugin not linked against decoder"
-! echo "$LDD_OUT" | grep -q 'not found' \
+! grep -q 'not found' <<<"$LDD_OUT" \
   || die "unresolved shared library dependency in plugin"
-nm -D --defined-only "$PLUGIN_SO" | grep -q spa_handle_factory_enum \
+NM_OUT="$(nm -D --defined-only "$PLUGIN_SO")"
+grep -q spa_handle_factory_enum <<<"$NM_OUT" \
   || die "spa_handle_factory_enum symbol missing"
 sha256sum "$PLUGIN_SO"
 
@@ -224,7 +228,7 @@ install -m 0755 "$PLUGIN_SO" "$OVERLAY_SO"
 sha256sum "$OVERLAY_SO"
 SPA_OUT="$(spa-inspect "$OVERLAY_SO" 2>&1)" \
   || die "spa-inspect failed on overlay .so"
-echo "$SPA_OUT" | grep -q "api.codec.bluez5.media.ldac" \
+grep -q "api.codec.bluez5.media.ldac" <<<"$SPA_OUT" \
   || die "LDAC factory not found in spa-inspect output"
 
 info "Step 4: WirePlumber SPA_PLUGIN_DIR drop-in"
@@ -281,6 +285,12 @@ if [ "${#OBJS[@]}" -eq 0 ]; then
   warn "No MediaTransport objects found. Is the phone connected and playing?"
 fi
 
+# get-property prints `<signature> <value>`; strip the signature.
+get_prop() {
+  busctl get-property org.bluez "$1" org.bluez.MediaTransport1 "$2" 2>/dev/null \
+    | sed -E 's/^[a-y]+[[:space:]]+//' || true
+}
+
 LDAC_FOUND=0
 for obj in "${OBJS[@]}"; do
   intro="$(busctl introspect org.bluez "$obj" 2>/dev/null || true)"
@@ -289,10 +299,11 @@ for obj in "${OBJS[@]}"; do
     continue
   fi
 
-  has_iface=0; echo "$intro" | grep -q 'org.bluez.MediaTransport1' && has_iface=1
-  state="$(echo "$intro" | grep -oE '\.State[[:space:]]+.*' | awk '{print $3}' | tr -d '"' || true)"
-  codec="$(echo "$intro" | grep -oE '\.Codec[[:space:]]+.*' | awk '{print $3}' || true)"
-  cfg_line="$(echo "$intro" | grep -oE '\.Configuration[[:space:]]+.*' || true)"
+  has_iface=0
+  if grep -q 'org.bluez.MediaTransport1' <<<"$intro"; then has_iface=1; fi
+  state="$(get_prop "$obj" State | tr -d '"')"
+  codec="$(get_prop "$obj" Codec)"
+  cfg_line="$(get_prop "$obj" Configuration)"
   dev_mac="$(echo "$obj" | grep -oE 'dev_[0-9A-Fa-f_]+' | sed 's/^dev_//; s/_/:/g' | tr 'a-f' 'A-F' || true)"
 
   echo
@@ -303,14 +314,14 @@ for obj in "${OBJS[@]}"; do
   echo "   state:   ${state:-?}"
   [ -n "$cfg_line" ] && echo "   config:  $cfg_line"
 
-  if echo "$cfg_line" | grep -qE '45 1 0 0.*170 0'; then
+  if grep -qE '45 1 0 0 170 0' <<<"$cfg_line"; then
     echo "   decoded: Sony vendor 0x0000012D, LDAC codec 0x00AA"
   fi
 
   if [ "$has_iface" -eq 1 ] \
      && [ "$state" = "active" ] \
-     && echo "$cfg_line" | grep -qE '45 1 0 0.*170 0'; then
-    if [ -n "$dev_mac" ] && bluetoothctl info "$dev_mac" 2>/dev/null | grep -q 'Connected: yes'; then
+     && grep -qE '45 1 0 0 170 0' <<<"$cfg_line"; then
+    if [ -n "$dev_mac" ] && grep -q 'Connected: yes' <<<"$(bluetoothctl info "$dev_mac" 2>/dev/null)"; then
       LDAC_FOUND=1
       echo "   >>> LDAC active transport confirmed for connected device $dev_mac"
     else
